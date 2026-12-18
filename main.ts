@@ -1,107 +1,146 @@
-// Free Solana Hourly Bars Sprint — cross-sectional rotation bot.
+// EMA-regime rotation for the free Solana hourly-bars sprint.
 //
-// Buy-and-hold spreads the stake evenly over all symbols; this bot instead
-// ranks the symbols every 6 bars by a blend of 24h return, distance above
-// the 48h mean and 6h momentum, then holds only the top four whose trend
-// is actually positive, weighted by rank (roughly 24/22/20/18% when all
-// four qualify, scaled down when fewer do, so a falling market leaves most
-// of the stake in cash). A held symbol is cut immediately if it falls 9%
-// below its average cost or its 6h momentum breaks under -8%, whatever the
-// rotation clock says. A 1.5%-of-equity dust threshold keeps fees plus
-// slippage from eating the rotation edge, and every weight stays under the
-// 25% house cap. The aim is to beat buy-and-hold by owning the strongest
-// names in a rising tape and owning little in a falling one.
+// Each symbol carries a fast (8h) and slow (32h) exponential average of
+// hourly closes. Every four bars the bot scores symbols by EMA spread
+// plus 12h momentum minus recent volatility, then concentrates the stake
+// in the best two names whose fast average sits above the slow one
+// (24% and 20%, under the 25% cap). When nothing is in an uptrend the
+// stake mostly sits in cash, which is how it aims to finish above the
+// buy-and-hold baseline in a falling tape; in a rising tape it owns the
+// strongest names instead of everything. A position is cut at once on an
+// 8% cost-basis loss or a fast-average cross below the slow one.
 //
-// Deterministic: no clock, no randomness, no I/O.
+// Deterministic: no wall clock, no randomness, no I/O.
 
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const SLIPPAGE_BPS = 1000;
-const ROTATE_EVERY = 6;
-const RANK_WEIGHTS = [0.24, 0.22, 0.2, 0.18];
+const SLIPPAGE = 1000;
+const REBALANCE_EVERY = 4; // hourly bars: re-ranking oftener just pays fees
+const WEIGHTS = [0.24, 0.2];
+const FAST_SPAN = 8;
+const SLOW_SPAN = 32;
 
-const closes = new Map<string, number[]>();
-let barCount = 0;
+type Track = {
+  fast: number;
+  slow: number;
+  closes: number[];
+};
 
-function rankScore(sym: string): number {
-  const c = closes.get(sym)!;
-  const n = c.length;
-  const last = c[n - 1];
-  const back = (h: number) => c[Math.max(0, n - 1 - h)];
-  const window = c.slice(Math.max(0, n - 48));
-  const mean48 = window.reduce((a, b) => a + b, 0) / window.length;
-  const ret24 = last / back(24) - 1;
-  const ret6 = last / back(6) - 1;
-  const aboveMean = last / mean48 - 1;
-  return ret24 * 1.5 + aboveMean * 1.1 + ret6 * 0.9;
+const tracks = new Map<string, Track>();
+let barsSeen = 0;
+
+function trackFor(symbol: string): Track {
+  let track = tracks.get(symbol);
+  if (!track) {
+    track = { fast: 0, slow: 0, closes: [] };
+    tracks.set(symbol, track);
+  }
+  return track;
 }
 
-function mom6(sym: string): number {
-  const c = closes.get(sym)!;
-  const n = c.length;
-  return c[n - 1] / c[Math.max(0, n - 7)] - 1;
+function absorb(symbol: string, close: number): void {
+  const track = trackFor(symbol);
+  if (track.closes.length === 0) {
+    track.fast = close;
+    track.slow = close;
+  } else {
+    track.fast += (close - track.fast) * (2 / (FAST_SPAN + 1));
+    track.slow += (close - track.slow) * (2 / (SLOW_SPAN + 1));
+  }
+  track.closes.push(close);
+  if (track.closes.length > 72) track.closes.shift();
+}
+
+function scoreOf(symbol: string): number {
+  const track = tracks.get(symbol)!;
+  const closes = track.closes;
+  const last = closes[closes.length - 1];
+  const twelveAgo = closes[Math.max(0, closes.length - 13)];
+  const momentum12 = last / twelveAgo - 1;
+  const spread = track.fast / track.slow - 1;
+  let squared = 0;
+  const window = closes.slice(-24);
+  for (let i = 1; i < window.length; i++) {
+    const step = window[i] / window[i - 1] - 1;
+    squared += step * step;
+  }
+  const volatility = Math.sqrt(squared / Math.max(1, window.length - 1));
+  return spread * 2.4 + momentum12 * 1.1 - volatility * 1.6;
+}
+
+function inUptrend(symbol: string): boolean {
+  const track = tracks.get(symbol)!;
+  return track.fast > track.slow * 1.004;
 }
 
 await runBars({
   onBatch(state, batch) {
-    for (const bar of batch.bars) {
-      const list = closes.get(bar.symbol) ?? [];
-      list.push(Number(bar.c));
-      if (list.length > 96) list.shift();
-      closes.set(bar.symbol, list);
-    }
+    for (const bar of batch.bars) absorb(bar.symbol, Number(bar.c));
     if (state.warmingUp) return [];
-    barCount += 1;
+    barsSeen += 1;
 
-    const symbols = state.hello.symbols.map((s) => s.symbol).filter((sym) => closes.has(sym));
+    const symbols = state.hello.symbols
+      .map((entry) => entry.symbol)
+      .filter((symbol) => tracks.has(symbol));
     if (symbols.length === 0) return [];
-    const orders: OrderInput[] = [];
-    const equity = Number(state.equity);
-    const dust = equity * 0.015;
 
-    const stopped = new Set<string>();
-    for (const sym of symbols) {
-      const pos = state.positions.get(sym);
-      if (!pos || pos.qty === 0n) continue;
-      const value = Number(state.value(sym, pos.qty));
-      const cost = Number(pos.cost);
-      if ((cost > 0 && value < cost * 0.91) || mom6(sym) < -0.08) {
-        orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: SLIPPAGE_BPS });
-        stopped.add(sym);
+    const equity = Number(state.equity);
+    const dust = equity * 0.012;
+    const orders: OrderInput[] = [];
+    const cut = new Set<string>();
+
+    // Protective exits run every bar, not just on rebalance bars.
+    for (const symbol of symbols) {
+      const position = state.positions.get(symbol);
+      if (!position || position.qty === 0n) continue;
+      const heldValue = Number(state.value(symbol, position.qty));
+      const cost = Number(position.cost);
+      const track = tracks.get(symbol)!;
+      const crossedDown = track.fast < track.slow * 0.996;
+      if ((cost > 0 && heldValue < cost * 0.92) || crossedDown) {
+        orders.push({ side: 'sell', symbol, qty: position.qty, max_slippage_bps: SLIPPAGE });
+        cut.add(symbol);
       }
     }
-    if (barCount % ROTATE_EVERY !== 1) return orders;
+    if (barsSeen % REBALANCE_EVERY !== 1) return orders;
 
     const ranked = symbols
-      .map((sym) => ({ sym, score: rankScore(sym) }))
-      .sort((a, b) => b.score - a.score || (a.sym < b.sym ? -1 : 1));
-    const target = new Map<string, number>();
-    let rank = 0;
-    for (const { sym, score } of ranked) {
-      if (rank >= RANK_WEIGHTS.length) break;
-      if (score <= 0.03 || stopped.has(sym)) continue;
-      target.set(sym, RANK_WEIGHTS[rank]);
-      rank += 1;
-    }
+      .filter((symbol) => !cut.has(symbol) && inUptrend(symbol))
+      .map((symbol) => ({ symbol, score: scoreOf(symbol) }))
+      .filter((entry) => entry.score > 0.004)
+      .sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
+
+    const targetWeight = new Map<string, number>();
+    ranked.slice(0, WEIGHTS.length).forEach((entry, index) => {
+      targetWeight.set(entry.symbol, WEIGHTS[index]);
+    });
 
     const buys: OrderInput[] = [];
-    let cashLeft = Number(state.cash);
-    for (const sym of symbols) {
-      if (stopped.has(sym)) continue;
-      const pos = state.positions.get(sym);
-      const heldValue = pos ? Number(state.value(sym, pos.qty)) : 0;
-      const delta = (target.get(sym) ?? 0) * equity - heldValue;
-      if (delta < -dust && pos && pos.qty > 0n) {
+    let cashAvailable = Number(state.cash);
+    for (const symbol of symbols) {
+      if (cut.has(symbol)) continue;
+      const position = state.positions.get(symbol);
+      const heldValue = position ? Number(state.value(symbol, position.qty)) : 0;
+      const delta = (targetWeight.get(symbol) ?? 0) * equity - heldValue;
+      if (delta < -dust && position && position.qty > 0n) {
         const sellValue = Math.min(heldValue, -delta);
         const qty = sellValue >= heldValue * 0.98
-          ? pos.qty
-          : (pos.qty * BigInt(Math.floor(sellValue))) / BigInt(Math.max(1, Math.floor(heldValue)));
-        if (qty > 0n) orders.push({ side: 'sell', symbol: sym, qty, max_slippage_bps: SLIPPAGE_BPS });
-      } else if (delta > dust && cashLeft > dust) {
-        const spend = Math.min(delta, cashLeft * 0.98, Number(state.weightRoom(sym)));
+          ? position.qty
+          : (position.qty * BigInt(Math.floor(sellValue)))
+            / BigInt(Math.max(1, Math.floor(heldValue)));
+        if (qty > 0n) {
+          orders.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE });
+        }
+      } else if (delta > dust && cashAvailable > dust) {
+        const spend = Math.min(delta, cashAvailable * 0.98, Number(state.weightRoom(symbol)));
         if (spend > dust) {
-          buys.push({ side: 'buy', symbol: sym, notional_quote_units: BigInt(Math.floor(spend)), max_slippage_bps: SLIPPAGE_BPS });
-          cashLeft -= spend;
+          buys.push({
+            side: 'buy',
+            symbol,
+            notional_quote_units: BigInt(Math.floor(spend)),
+            max_slippage_bps: SLIPPAGE,
+          });
+          cashAvailable -= spend;
         }
       }
     }
